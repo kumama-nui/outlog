@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Keep zsh terminal output so it can be exported after the command finishes."""
+import argparse
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shlex
+import shutil
+import signal
+import sys
+import tempfile
+import termios
+import time
+import tty
+import uuid
+
+HOOK = r'''
+autoload -Uz add-zsh-hook
+typeset -gi _outlog_id=0 _outlog_running=0
+_outlog_preexec() {
+    # Management commands must not replace the last useful command.
+    case "$1" in
+        outlog\ *|outlog|*/outlog\ *) _outlog_running=0; return ;;
+    esac
+    (( ++_outlog_id ))
+    _outlog_running=1
+    typeset -g _outlog_saved_eol=$PROMPT_EOL_MARK
+    # zsh renders PROMPT_EOL_MARK before precmd, even after newline output.
+    # Close the capture before that rendering so its padding stays out of logs.
+    if [[ -o promptpercent ]]; then
+        PROMPT_EOL_MARK='%{'$'\033]outlog;'"$OUTLOG_TOKEN;end;$_outlog_id;%?"$'\007''%}'"$_outlog_saved_eol"
+    fi
+    local stem="$OUTLOG_SESSION_DIR/commands/$_outlog_id"
+    (umask 077; print -r -- "$1" > "$stem.cmd")
+    builtin printf '\033]outlog;%s;start;%s\007' "$OUTLOG_TOKEN" "$_outlog_id"
+}
+_outlog_precmd() {
+    local result=$?
+    if (( _outlog_running )); then
+        builtin printf '\033]outlog;%s;end;%s;%s\007' "$OUTLOG_TOKEN" "$_outlog_id" "$result"
+        _outlog_running=0
+        PROMPT_EOL_MARK=$_outlog_saved_eol
+    fi
+    return $result
+}
+add-zsh-hook preexec _outlog_preexec
+# Run before other precmd hooks so their output is not part of the command.
+precmd_functions=(_outlog_precmd ${precmd_functions:#_outlog_precmd})
+'''
+
+
+def root_dir():
+    # A private, per-user temporary directory; never follow a pre-existing symlink.
+    path = Path(tempfile.gettempdir()) / f"outlog-{os.getuid()}"
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = path.lstat()
+    if path.is_symlink() or not path.is_dir() or info.st_uid != os.getuid():
+        raise ValueError(f"Unsafe cache directory: {path}")
+    path.chmod(0o700)
+    return path
+
+
+def session_path(value=None):
+    value = value or os.environ.get("OUTLOG_SESSION_DIR")
+    root = root_dir()
+    if value:
+        path = Path(value)
+        if not path.is_absolute():
+            path = root / path
+        if path.parent != root or not path.is_dir() or path.is_symlink():
+            raise ValueError("記録セッションが見つかりません")
+        return path
+    sessions = sorted(root.glob("session-*"), key=lambda p: p.stat().st_mtime)
+    if not sessions:
+        raise ValueError("記録がありません。outlog start で開始してください")
+    return sessions[-1]
+
+
+def command_records(session):
+    result = []
+    for path in (session / "commands").glob("*.json"):
+        item = json.loads(path.read_text())
+        item["command"] = path.with_suffix(".cmd").read_text().rstrip("\n")
+        result.append(item)
+    return sorted(result, key=lambda x: x["id"])
+
+
+class Recorder:
+    """Split a PTY byte stream, including markers split across reads."""
+    def __init__(self, session, token, emit):
+        self.session = session
+        self.prefix = b"\x1b]outlog;" + token.encode() + b";"
+        self.emit = emit
+        self.pending = b""
+        self.current = None
+        self.output = None
+        self.transcript = (session / "terminal.raw").open("ab", buffering=0)
+
+    def write(self, data):
+        if data:
+            self.transcript.write(data)
+            if self.output:
+                self.output.write(data)
+            self.emit(data)
+
+    def finish_command(self, status=None):
+        if self.current is not None:
+            self.output.close()
+            record = {"id": self.current, "status": status,
+                      "finished": time.time()}
+            path = self.session / "commands" / f"{self.current}.json"
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(record))
+            temporary.replace(path)
+            self.current = self.output = None
+
+    def feed(self, data):
+        self.pending += data
+        while self.pending:
+            start = self.pending.find(self.prefix)
+            if start < 0:
+                # Only retain a suffix that could be the beginning of a marker.
+                count = min(len(self.pending), len(self.prefix) - 1)
+                while count and not self.prefix.startswith(self.pending[-count:]):
+                    count -= 1
+                if count:
+                    self.write(self.pending[:-count])
+                    self.pending = self.pending[-count:]
+                else:
+                    self.write(self.pending)
+                    self.pending = b""
+                return
+            if start:
+                self.write(self.pending[:start])
+                self.pending = self.pending[start:]
+            end = self.pending.find(b"\x07", len(self.prefix))
+            if end < 0:
+                # A malformed marker must not cause unbounded buffering.
+                if len(self.pending) > 256:
+                    self.write(self.pending[:1])
+                    self.pending = self.pending[1:]
+                    continue
+                return
+            body = self.pending[len(self.prefix):end]
+            self.pending = self.pending[end + 1:]
+            fields = body.split(b";")
+            if len(fields) == 2 and fields[0] == b"start" and fields[1].isdigit():
+                self.finish_command()
+                self.current = int(fields[1])
+                self.output = (self.session / "commands" / f"{self.current}.raw").open("ab", buffering=0)
+            elif (len(fields) == 3 and fields[0] == b"end"
+                  and fields[1].isdigit() and fields[2].isdigit()):
+                if int(fields[1]) == self.current:
+                    self.finish_command(int(fields[2]))
+            else:
+                self.write(self.prefix + body + b"\x07")
+
+    def close(self):
+        self.write(self.pending)
+        self.pending = b""
+        self.finish_command()
+        self.transcript.close()
+
+
+def start():
+    if os.environ.get("OUTLOG_SESSION_DIR"):
+        raise ValueError("このシェルはすでに記録中です")
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("outlog start は対話端末で実行してください")
+    shell = shutil.which("zsh")
+    if not shell:
+        raise ValueError("zsh が必要です")
+    session = root_dir() / (time.strftime("session-%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])
+    session.mkdir(mode=0o700)
+    (session / "commands").mkdir(mode=0o700)
+    config = session / "zsh"
+    config.mkdir(mode=0o700)
+    original = os.environ.get("ZDOTDIR", str(Path.home()))
+    config_q = shlex.quote(str(config))
+    original_q = shlex.quote(original)
+    # Load the user's startup files in a nested PTY, then add capture hooks.
+    (config / ".zshenv").write_text(
+        f"ZDOTDIR={original_q}\n[[ -r $ZDOTDIR/.zshenv ]] && source $ZDOTDIR/.zshenv\n"
+        f"export OUTLOG_ORIGINAL_ZDOTDIR=$ZDOTDIR\nZDOTDIR={config_q}\n")
+    (config / ".zshrc").write_text(
+        'ZDOTDIR=$OUTLOG_ORIGINAL_ZDOTDIR\n'
+        '[[ -r $ZDOTDIR/.zshrc ]] && source $ZDOTDIR/.zshrc\n' + HOOK)
+    token = uuid.uuid4().hex
+    print(f"出力を一時記録しています: {session.name}\n終了: exit / 保存: outlog save 結果.txt", flush=True)
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    saved_terminal = termios.tcgetattr(stdin_fd)
+    old_umask = os.umask(0o077)
+    pid, master = pty.fork()
+    if pid == 0:
+        os.environ.update(OUTLOG_SESSION_DIR=str(session), OUTLOG_TOKEN=token,
+                          ZDOTDIR=str(config))
+        # Make this executable available even when launched by absolute path.
+        os.environ["PATH"] = str(Path(__file__).resolve().parent) + os.pathsep + os.environ.get("PATH", "")
+        os.execv(shell, [shell, "-i"])
+
+    def emit(data):
+        view = memoryview(data)
+        while view:
+            view = view[os.write(stdout_fd, view):]
+
+    recorder = Recorder(session, token, emit)
+
+    def resize(*_):
+        try:
+            size = fcntl.ioctl(stdin_fd, termios.TIOCGWINSZ, b"\0" * 8)
+            fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+        except OSError:
+            pass
+
+    previous_resize = signal.signal(signal.SIGWINCH, resize)
+    previous_signals = {}
+    def stop(signum, _frame):
+        try:
+            os.kill(pid, signum)
+        except ProcessLookupError:
+            pass
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        previous_signals[sig] = signal.signal(sig, stop)
+    resize()
+    try:
+        tty.setraw(stdin_fd)
+        inputs = [master, stdin_fd]
+        while True:
+            ready, _, _ = select.select(inputs, [], [])
+            if master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+                if not data:
+                    break
+                recorder.feed(data)
+            if stdin_fd in ready:
+                data = os.read(stdin_fd, 65536)
+                if data:
+                    os.write(master, data)
+                else:
+                    inputs.remove(stdin_fd)
+    finally:
+        termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved_terminal)
+        signal.signal(signal.SIGWINCH, previous_resize)
+        for sig, handler in previous_signals.items():
+            signal.signal(sig, handler)
+        recorder.close()
+        os.close(master)
+        os.umask(old_umask)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status)
+
+
+ANSI = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b(?![\[\]])[@-_]")
+
+
+def export(source, target, raw=False, limit=None):
+    # Carry incomplete escape sequences and CRLF pairs across read boundaries.
+    pending = b""
+    while True:
+        block = source.read(65536 if limit is None else min(65536, limit))
+        if limit is not None:
+            limit -= len(block)
+        if not block:
+            if pending:
+                target.write(ANSI.sub(b"", pending).replace(b"\r\n", b"\n"))
+            return
+        if raw:
+            target.write(block)
+            continue
+        pending += block
+        # Preserve a final incomplete ANSI sequence, bounded for malformed data.
+        last_escape = pending.rfind(b"\x1b")
+        cut = len(pending)
+        if last_escape >= 0 and not ANSI.match(pending, last_escape) and len(pending) - last_escape < 8192:
+            cut = last_escape
+        if cut == len(pending) and pending.endswith(b"\r"):
+            cut -= 1
+        target.write(ANSI.sub(b"", pending[:cut]).replace(b"\r\n", b"\n"))
+        pending = pending[cut:]
+
+
+def install():
+    rc = Path(os.environ.get("ZDOTDIR", str(Path.home()))) / ".zshrc"
+    marker = "# >>> outlog automatic recording >>>"
+    text = rc.read_text() if rc.exists() else ""
+    if marker in text:
+        print(f"設定済み: {rc}")
+        return
+    executable = shlex.quote(str(Path(__file__).resolve()))
+    snippet = (f"\n{marker}\n"
+               'if [[ -o interactive && -t 0 && -t 1 && -z ${OUTLOG_SESSION_DIR:-} ]]; then\n'
+               f"    exec {executable} start\nfi\n"
+               "# <<< outlog automatic recording <<<\n")
+    if rc.exists():
+        backup = rc.with_name(rc.name + ".outlog-backup-" + uuid.uuid4().hex[:8])
+        shutil.copy2(rc, backup)
+        print(f"設定のバックアップ: {backup}")
+    rc.write_text(text + snippet)
+    print(f"自動記録を設定しました: {rc}（次に開く端末から有効）")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("start", help="記録付きの対話 zsh を開く")
+    sub.add_parser("install", help="今後の zsh 端末で自動開始する設定を追加")
+    for name in ("list", "save", "show"):
+        p = sub.add_parser(name)
+        p.add_argument("--session", help="対象セッション名（省略時は現在または最新）")
+        if name == "list":
+            p.add_argument("--sessions", action="store_true")
+        else:
+            p.add_argument("--id", type=int, help="list に表示されるコマンド番号")
+            p.add_argument("--all", action="store_true", help="セッション全体（プロンプト等も含む）")
+            p.add_argument("--raw", action="store_true", help="色・端末制御コードをそのまま保存")
+            if name == "save":
+                p.add_argument("file", type=Path)
+                p.add_argument("--force", action="store_true", help="既存ファイルを上書き")
+    args = parser.parse_args()
+    if args.action == "start":
+        return start()
+    if args.action == "install":
+        return install()
+    if args.action == "list" and args.sessions:
+        for path in sorted(root_dir().glob("session-*")):
+            print(path.name)
+        return
+    session = session_path(args.session)
+    records = command_records(session)
+    if args.action == "list":
+        print(f"セッション: {session.name}")
+        for item in records:
+            command = item["command"].replace("\n", " ")
+            print(f'{item["id"]:>5}  exit={str(item["status"]):<4}  {command}')
+        return
+    if args.all and args.id is not None:
+        raise ValueError("--all と --id は同時に指定できません")
+    if args.all:
+        source = session / "terminal.raw"
+    else:
+        matches = [r for r in records if args.id is None or r["id"] == args.id]
+        if not matches:
+            raise ValueError("対象の記録がありません")
+        source = session / "commands" / f'{matches[-1]["id"]}.raw'
+    with source.open("rb") as stream:
+        if args.action == "show":
+            export(stream, sys.stdout.buffer, args.raw, os.fstat(stream.fileno()).st_size)
+        else:
+            with args.file.open("wb" if args.force else "xb") as target:
+                export(stream, target, args.raw, os.fstat(stream.fileno()).st_size)
+            print(f"保存しました: {args.file}")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() or 0)
+    except (ValueError, OSError) as exc:
+        print(f"outlog: {exc}", file=sys.stderr)
+        sys.exit(1)
