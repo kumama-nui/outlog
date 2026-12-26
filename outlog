@@ -362,7 +362,6 @@ def main():
         else:
             with args.file.open("wb" if args.force else "xb") as target:
                 export(stream, target, args.raw, os.fstat(stream.fileno()).st_size)
-            print(f"保存しました: {args.file}")
 
 
 if __name__ == "__main__":
